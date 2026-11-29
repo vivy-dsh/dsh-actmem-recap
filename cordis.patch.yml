@@ -19,3 +19,13 @@
         #   tags: [recap]  # keep 'owner' out: it wins the 「初次相遇」 promotion
         #   maxChars: 600
         #   timeoutMs: 15000
+        # temp:            # 临时记忆卡：按轮次补齐 recap 覆盖不到的近期对话
+        #   enabled: true
+        #   windowMinutes: 1440    # 24 小时
+        #   maxChars: 1500         # 注入文本上限
+        #   fullEntries: 3         # 最近几条给全文，其余给一行索引
+        #   indexChars: 42         # 索引摘要字数
+        #   userMaxChars: 300      # 单条用户消息上限
+        #   assistantHeadChars: 150
+        #   assistantTailChars: 100
+        #   maxEntries: 200        # temp.jsonl 压实阈值

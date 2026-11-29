@@ -21,6 +21,12 @@ import { isAbsolute, join, resolve } from 'node:path'
 import { buildRecapPrompt, DEFAULT_HISTORY_MAX_BYTES } from './prompt.mjs'
 import { parseRecap, RecapParseError, renderRecap } from './parse.mjs'
 import { CARD_TEXT_MAX_CHARS, rememberRecap } from './remember.mjs'
+import { recentExchanges } from './history.mjs'
+import {
+  composeTempEntry, createTempProvider, createTempStore, isSubagentSession,
+  normalizeTempConfig, renderTempBlock, selectTempEntries, sessionIdOfAgent,
+  TEMP_CONTEXT_NAME, TEMP_CONTEXT_ORDER,
+} from './temp.mjs'
 
 export const name = 'dsh-actmem-recap'
 export const inject = ['agents', 'commands', 'llm']
@@ -62,6 +68,9 @@ const DEFAULTS = Object.freeze({
     maxChars: CARD_TEXT_MAX_CHARS,
     timeoutMs: 15_000,
   }),
+  // 临时记忆卡：未 recap 的会话在窗口内的轮次，可以被新会话看见。
+  // 详见 temp.mjs 与 README「临时记忆卡」一节。
+  temp: Object.freeze({}),
 })
 
 /**
@@ -79,6 +88,12 @@ export function apply(ctx, config = {}) {
   const store = createStore(options.stateDir)
   const sessions = new Map()
   const inFlight = new Set()
+
+  // 临时记忆卡：按**轮次**决定某一轮要不要进池子、要不要被看见。recap 只覆盖到
+  // 它生成那一刻为止的轮次，之后的新轮次既不在 recap 里、也不该被它的存在挡住。
+  // 重启后从账本播种，否则已 recap 过的老轮次会重新开始往临时卡里写。
+  const recapCoverage = new Map(store.recapCoverage())
+  const tempStore = options.temp.enabled ? createTempStore(options.stateDir) : undefined
 
   const sessionState = sessionId => {
     const existing = sessions.get(sessionId)
@@ -119,6 +134,11 @@ export function apply(ctx, config = {}) {
         ...result.usage === undefined ? {} : { usage: result.usage },
       }
       store.append(record)
+      // The recap now owns every turn up to this one. Later turns re-enter the
+      // temporary card; earlier ones never do again.
+      if (Number.isInteger(record.turn) && record.turn > (recapCoverage.get(record.sessionId) ?? -1)) {
+        recapCoverage.set(record.sessionId, record.turn)
+      }
       const state = sessionState(record.sessionId)
       state.lastRecapAt = Date.now()
       state.lastRecapTurn = result.turn
@@ -157,9 +177,11 @@ export function apply(ctx, config = {}) {
 
   // Automatic schedule: turn count and wall clock, never context pressure.
   const onSessionEvent = (session, event) => {
-    if (!options.auto || event?.type !== 'turn/end') return
+    if (event?.type !== 'turn/end') return
     const sessionId = String(session?.id ?? '')
     if (sessionId.length === 0) return
+    captureTempEntry(session, event)
+    if (!options.auto) return
     const state = sessionState(sessionId)
     const turn = typeof event.data?.turn === 'number' ? event.data.turn : undefined
     if (turn !== undefined) state.turn = turn
@@ -181,6 +203,40 @@ export function apply(ctx, config = {}) {
     })
   }
 
+  /**
+   * Feed one finished turn into the temporary card.
+   *
+   * The gate is per turn, not per session: a recap only covers the turns it was
+   * generated from. A session recap'd at turn 14 keeps contributing turns 15+,
+   * because those turns are covered by neither the recap nor the card otherwise.
+   * A write failure never affects the turn.
+   */
+  function captureTempEntry(session, event) {
+    if (tempStore === undefined) return
+    const sessionId = String(session?.id ?? '')
+    if (sessionId.length === 0) return
+    if (isSubagentSession(session)) return
+    const turn = typeof event.data?.turn === 'number' ? event.data.turn : undefined
+    if (turn !== undefined && turn <= (recapCoverage.get(sessionId) ?? -1)) return
+    try {
+      const [exchange] = recentExchanges(visibleCells(session), 1)
+      if (exchange === undefined) return
+      const composed = composeTempEntry(exchange, options.temp)
+      if (composed === undefined) return
+      const atMs = Date.now()
+      tempStore.append({
+        atMs,
+        sessionId,
+        ...typeof event.data?.turn === 'number' ? { turn: event.data.turn } : {},
+        user: composed.user,
+        assistant: composed.assistant,
+        ...composed.truncated ? { truncated: true } : {},
+      }, options.temp)
+    } catch (error) {
+      ctx.logger?.warn?.(`[actmem-recap] could not write the temporary card: ${describe(error)}`)
+    }
+  }
+
   ctx.effect(function* registerActmemRecap() {
     yield ctx.on('session/event', onSessionEvent)
     yield ctx.commands.register({
@@ -191,7 +247,44 @@ export function apply(ctx, config = {}) {
     })
   }, 'actmem-recap lifecycle')
 
-  ctx.logger?.info?.(`[actmem-recap] ready (auto=${options.auto}, deliver=${options.deliver}, store=${store.file})`)
+  // The temporary card reaches the model as runtime context, not as a system
+  // section: a `complete: true` section would shadow every other section, and a
+  // section changing per turn would rewrite the cached prompt prefix.
+  if (tempStore !== undefined) {
+    const provider = createTempProvider({
+      read: sessionId => {
+        const entries = selectTempEntries(tempStore.read(), {
+          nowMs: Date.now(),
+          windowMinutes: options.temp.windowMinutes,
+          sessionId,
+          // 按轮次判：被 recap 覆盖过的轮次才跳过，之后的新轮次照常可见。
+          isCovered: (id, turn) => turn <= (recapCoverage.get(id) ?? -1),
+        })
+        return renderTempBlock(entries, options.temp)
+      },
+      sessionIdOf: sessionIdOfAgent,
+      // 子 agent 不该拿到别的会话的近况：它的上下文会变成工具输出（也不该）。
+      allow: agent => !isSubagentSession(agent?.session),
+      warn: message => ctx.logger?.warn?.(`[actmem-recap] ${message}`),
+    })
+    // 没有 systemPrompt 能力就只是没有投递：账本照写、命令照用，不因此让插件失败。
+    if (typeof ctx.inject === 'function') {
+      ctx.inject(['systemPrompt'], scope => {
+        scope.systemPrompt.context({
+          name: TEMP_CONTEXT_NAME,
+          order: TEMP_CONTEXT_ORDER,
+          text: context => provider.text(context?.agent),
+          // 条目里可能有 {{...}} 形态的文字，不要当提示词变量去插值。
+          interpolate: false,
+        })
+      })
+    } else {
+      ctx.logger?.warn?.('[actmem-recap] 临时记忆卡投递不可用（缺少 systemPrompt 能力），账本继续记录')
+    }
+  }
+
+  const tempNote = tempStore === undefined ? 'off' : `${options.temp.windowMinutes}min/${options.temp.maxChars}chars`
+  ctx.logger?.info?.(`[actmem-recap] ready (auto=${options.auto}, deliver=${options.deliver}, store=${store.file}, temp=${tempNote})`)
 }
 
 /**
@@ -377,6 +470,26 @@ function createStore(stateDir) {
     append(record) {
       appendFileSync(file, `${JSON.stringify(record)}\n`, 'utf8')
     },
+    /** Every session id with its highest recap'd turn; seeds the temp-card gate. */
+    /** @returns `Map<sessionId, maxCoveredTurn>`; a recap without a turn counts as 0. */
+    recapCoverage() {
+      const coverage = new Map()
+      if (!existsSync(file)) return coverage
+      for (const line of readFileSync(file, 'utf8').split('\n')) {
+        const trimmed = line.trim()
+        if (trimmed.length === 0) continue
+        try {
+          const record = JSON.parse(trimmed)
+          if (typeof record?.sessionId !== 'string' || record.sessionId.length === 0) continue
+          const turn = Number.isInteger(record.turn) ? record.turn : 0
+          const previous = coverage.get(record.sessionId) ?? -1
+          if (turn > previous) coverage.set(record.sessionId, turn)
+        } catch {
+          // A torn final line from an interrupted write must not hide older records.
+        }
+      }
+      return coverage
+    },
     latest(sessionId) {
       if (!existsSync(file)) return undefined
       const lines = readFileSync(file, 'utf8').split('\n')
@@ -413,7 +526,8 @@ function normalizeConfig(config) {
     throw new TypeError('dsh-actmem-recap: historyMaxBytes and maxTokens must be positive')
   }
   const card = normalizeCardConfig(merged.card)
-  return Object.freeze({ ...merged, stateDir, card })
+  const temp = normalizeTempConfig(merged.temp)
+  return Object.freeze({ ...merged, stateDir, card, temp })
 }
 
 /**
