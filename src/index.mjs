@@ -23,7 +23,7 @@ import { parseRecap, RecapParseError, renderRecap } from './parse.mjs'
 import { CARD_TEXT_MAX_CHARS, rememberRecap } from './remember.mjs'
 import { recentExchanges } from './history.mjs'
 import {
-  composeTempEntry, createTempProvider, createTempStore, isSubagentSession,
+  composeTempEntry, createTempProvider, createTempStore, isInternalSessionId, isSubagentSession,
   normalizeTempConfig, renderTempBlock, selectTempEntries, sessionIdOfAgent,
   TEMP_CONTEXT_NAME, TEMP_CONTEXT_ORDER,
 } from './temp.mjs'
@@ -216,6 +216,10 @@ export function apply(ctx, config = {}) {
     const sessionId = String(session?.id ?? '')
     if (sessionId.length === 0) return
     if (isSubagentSession(session)) return
+    // 做梦 / 执行器 / 路由器都是系统自己开的会话，不是主人的话。Dream 会话
+    // 的第一条用户消息是演化器写给执行模型的完整指令，投给新会话既污染上下文
+    // 又挤掉真实对话。写在写侧，历史遗留由读侧再挡一道。
+    if (isInternalSessionId(sessionId)) return
     const turn = typeof event.data?.turn === 'number' ? event.data.turn : undefined
     if (turn !== undefined && turn <= (recapCoverage.get(sessionId) ?? -1)) return
     try {

@@ -207,11 +207,14 @@ export function createTempStore(stateDir) {
      */
     append(entry, { maxEntries, windowMinutes }) {
       const existing = read()
-      if (existing.length + 1 > maxEntries) {
+      // 历史遗留的内部会话行（修好之前写进来的 Dream 指令）每写一次顺手清一次。
+      // 读侧虽然已经挡住了，但它们留在盘上只会让下次排查时误以为还在生效。
+      const legacy = existing.some(item => isInternalSessionId(item.sessionId))
+      if (legacy || existing.length + 1 > maxEntries) {
         // Keep only what the window could still select; the read side filters
         // by age anyway, so this pass exists purely for disk hygiene.
         const cutoff = entry.atMs - windowMinutes * 60_000
-        const kept = existing.filter(item => item.atMs >= cutoff)
+        const kept = existing.filter(item => item.atMs >= cutoff && !isInternalSessionId(item.sessionId))
         writeFileSync(file, kept.map(item => `${JSON.stringify(item)}\n`).join(''), 'utf8')
       } else if (endsMidLine()) {
         // A torn final line without a newline would swallow the next append,
@@ -244,6 +247,9 @@ export function selectTempEntries(entries, { nowMs, windowMinutes, sessionId, is
   for (const entry of entries) {
     if (entry.atMs < oldest || entry.atMs > newest) continue
     if (entry.sessionId === sessionId) continue
+    // 读侧也要挡：账本里可能已经躺着历史遗留的内部会话条目（修好之前写进去的
+    // Dream 指令），只在写侧挡等于让它们永远留在池子里投毒。
+    if (isInternalSessionId(entry.sessionId)) continue
     // 没有 turn 的条目（`turn/end` 缺轮次字段时写入的历史数据）无法证明已被
     // recap 覆盖，按「宁可多一条索引，不可漏」保留。
     if (Number.isInteger(entry.turn) && isCovered(entry.sessionId, entry.turn)) continue
@@ -428,6 +434,31 @@ export function isSubagentSession(session) {
   if (header === undefined || header === null) return false
   if (header.origin === 'subagent') return true
   return Number(header.delegationDepth ?? 0) > 0
+}
+
+/**
+ * 内部自动化会话的前缀。这些会话不是主人跟谁说的话，而是系统自己在干活：
+ * `dream-` 是一次 AutoDream 精炼、`worker-` 是执行器、`orchestrator-` 是路由器。
+ *
+ * 为什么必须挡在临时记忆卡外面：Dream 会话的第一条用户消息，就是演化器写给
+ * 执行模型的完整指令（"Use the diva-dream skill. Refine source evidence
+ * request dream_…"）。它被当成「主人最近说的话」投递给所有新会话时，一来等于
+ * 把做梦内容写进了别人的上下文，二来会挤掉真正的对话——而它本来就不需要
+ * 被谁「看见」。执行器与路由器同理：那是系统的调度噪音，不是人的话。
+ *
+ * 判据用前缀而不是 `header.origin`：Dream 会话是**根**会话（origin 不是
+ * subagent），靠 origin 挡不住它；前缀是这类会话唯一可靠的身份标记。
+ */
+const INTERNAL_SESSION_PREFIXES = ['dream-', 'worker-', 'orchestrator-']
+
+/**
+ * 这个会话是否是内部自动化会话（做梦 / 执行器 / 路由器）。
+ * @param sessionId - 会话 id。
+ * @returns 是则 true。
+ */
+export function isInternalSessionId(sessionId) {
+  const raw = String(sessionId ?? '')
+  return INTERNAL_SESSION_PREFIXES.some(prefix => raw.startsWith(prefix))
 }
 
 /** 会话 id，装配上下文里可能没有 agent（诊断装配）。 */
