@@ -20,7 +20,7 @@ import { randomUUID } from 'node:crypto'
 import { isAbsolute, join, resolve } from 'node:path'
 import { buildRecapPrompt, DEFAULT_HISTORY_MAX_BYTES } from './prompt.mjs'
 import { parseRecap, RecapParseError, renderRecap } from './parse.mjs'
-import { CARD_TEXT_MAX_CHARS, rememberRecap } from './remember.mjs'
+import { CARD_TEXT_MAX_CHARS, rememberFacts, rememberRecap } from './remember.mjs'
 import { recentExchanges } from './history.mjs'
 import {
   composeTempEntry, createTempProvider, createTempStore, isInternalSessionId, isSubagentSession,
@@ -38,7 +38,8 @@ const DEFAULT_MIN_COMPLETED_TURNS = 3
 const DEFAULT_MIN_TURNS_BETWEEN_RECAPS = 2
 const DEFAULT_MAX_TOKENS = 2048
 
-const DEFAULTS = Object.freeze({
+/** Exported for tests so the card placement default cannot silently drift back. */
+export const DEFAULTS = Object.freeze({
   enabled: true,
   auto: true,
   delayMs: DEFAULT_DELAY_MS,
@@ -59,7 +60,10 @@ const DEFAULTS = Object.freeze({
     // (The old automatic first-meeting promotion is gone: that slot is now
     // manual-only, but the ownership semantics above still apply.)
     enabled: true,
-    scope: 'qq',
+    // `local` = 本机可见、绝不外发。旧值是 `qq`，但 qq 记录在没拿到 QQ 会话 key
+    // 的会话里一律不可见（`cardPromptConversationKey` 只能反查 sessions.json），
+    // 于是简报写进去也没人读得到。详见 remember.mjs 的头注释。
+    scope: 'local',
     // 45 < 50 on purpose: the card's fast-forget rule needs `importance < 50`
     // ("超过 forgetAfterDays 且重要度 < 50 的非主人记忆可以彻底遗忘"), so a
     // working note actually becomes forgettable instead of fading for months.
@@ -67,6 +71,17 @@ const DEFAULTS = Object.freeze({
     tags: Object.freeze(['recap']),
     maxChars: CARD_TEXT_MAX_CHARS,
     timeoutMs: 15_000,
+    // D-a：**摘要不再进卡**，卡只收 facts。理由见下。
+    //
+    // 容量实测：单条摘要约 236 字，而注入预算 2200 字、`recent` 板块只有 8 个位
+    // （8×236 = 1888 字），只剩 312 字。摘要与事实都进卡，事实就没有位置了。
+    // 卡的定义是「记得的事」，不是「工作日志」；摘要仍完整写进 recaps.jsonl 与
+    // MemPalace 归档，`/recap last` 也照旧能看，不会丢。
+    writeSummaries: false,
+    /** 一次最多收几条事实；超出由 parse 截断。 */
+    maxFacts: 5,
+    /** 单条事实的缺省重要度；模型没给时用它。 */
+    factImportance: 60,
   }),
   // 临时记忆卡：未 recap 的会话在窗口内的轮次，可以被新会话看见。
   // 详见 temp.mjs 与 README「临时记忆卡」一节。
@@ -110,11 +125,22 @@ export function apply(ctx, config = {}) {
       const result = await generate(ctx, session, options, signal)
       if (result === undefined) return undefined
       const at = new Date().toISOString()
-      const remembered = card.enabled
-        ? await rememberRecap({ home, recap: result, at, turn: result.turn, config: card })
+      // 溯源：卡片记录要能反查回产生它的会话（`ctx.sessionQuery.readSession(id)`）。
+      const sessionId = String(session.id)
+      // D-a：摘要默认不进卡（见 DEFAULTS.card.writeSummaries 的注释）。
+      // 仍可配 true 恢复旧行为，那时摘要与事实都会进卡。
+      const remembered = card.enabled && card.writeSummaries
+        ? await rememberRecap({ home, recap: result, at, turn: result.turn, sessionId, config: card })
         : { stored: false, duplicate: false, reason: '' }
       if (!remembered.stored && !remembered.duplicate && remembered.reason.length > 0) {
         ctx.logger?.warn?.(`[actmem-recap] could not write the recap into the memory card: ${remembered.reason}`)
+      }
+      // facts 逐条进卡，每条带自己的重要度与会话锚点。
+      const factsWritten = card.enabled
+        ? await rememberFacts({ home, facts: result.facts, at, sessionId, config: card })
+        : { stored: 0, failed: [], skipped: 0 }
+      for (const failure of factsWritten.failed.slice(0, 3)) {
+        ctx.logger?.warn?.(`[actmem-recap] could not write a fact into the memory card: ${failure}`)
       }
       const record = {
         at,
@@ -537,15 +563,18 @@ function normalizeConfig(config) {
 /**
  * Validate the memory-card placement.
  *
- * `scope` is fixed to 'qq' on purpose: the card drops qq-scoped manual records
- * from the Bilibili context, while 'shared' and 'bili' scopes are rendered
- * there. A recap must never reach a public reply context, so the leaking
- * scopes are refused instead of honoured.
+ * `scope` is restricted to 'local' and 'qq' on purpose: the card renders
+ * 'shared' and 'bili' scopes into the Bilibili context, so those would leak a
+ * recap into a public reply. 'local' is the default — it is visible to every
+ * local conversation and explicitly excluded from the Bilibili context ('qq'
+ * is still accepted for a caller that wants session-scoped placement, but then
+ * only QQ-keyed sessions can read it back).
  */
-function normalizeCardConfig(card) {
+/** Exported for tests: the accepted card scopes are a privacy boundary. */
+export function normalizeCardConfig(card) {
   if (typeof card.enabled !== 'boolean') throw new TypeError('dsh-actmem-recap: card.enabled must be a boolean')
-  if (card.scope !== 'qq') {
-    throw new TypeError('dsh-actmem-recap: card.scope must be "qq" — shared/bili scopes reach the Bilibili context')
+  if (card.scope !== 'local' && card.scope !== 'qq') {
+    throw new TypeError('dsh-actmem-recap: card.scope must be "local" or "qq" — shared/bili scopes reach the Bilibili context')
   }
   if (!Number.isInteger(card.importance) || card.importance < 1 || card.importance > 100) {
     throw new TypeError('dsh-actmem-recap: card.importance must be an integer between 1 and 100')
@@ -558,6 +587,15 @@ function normalizeCardConfig(card) {
   }
   if (!Number.isInteger(card.timeoutMs) || card.timeoutMs < 1_000 || card.timeoutMs > 120_000) {
     throw new TypeError('dsh-actmem-recap: card.timeoutMs must be an integer between 1000 and 120000')
+  }
+  if (typeof card.writeSummaries !== 'boolean') {
+    throw new TypeError('dsh-actmem-recap: card.writeSummaries must be a boolean (false keeps the card for facts only)')
+  }
+  if (!Number.isInteger(card.maxFacts) || card.maxFacts < 0 || card.maxFacts > 20) {
+    throw new TypeError('dsh-actmem-recap: card.maxFacts must be an integer between 0 and 20')
+  }
+  if (!Number.isInteger(card.factImportance) || card.factImportance < 1 || card.factImportance > 100) {
+    throw new TypeError('dsh-actmem-recap: card.factImportance must be an integer between 1 and 100')
   }
   return Object.freeze({ ...card, tags: Object.freeze([...card.tags]) })
 }

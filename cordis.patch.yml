@@ -14,11 +14,18 @@
         # deliver: store   # store | inject   (inject appends the recap to the next step's context)
         # card:            # decaying memory-card placement; enabled by default
         #   enabled: true
-        #   scope: qq      # fixed: shared/bili scopes reach the Bilibili context and are refused
-        #   importance: 45 # < 50 = forgettable after forgetAfterDays; 50-64 = slow fade
+        #   scope: local   # local = visible to every local session, never to Bilibili;
+        #                  # qq = only sessions that resolve a QQ conversation key can read it back
+        #   importance: 45 # summary importance (< 50 = forgettable after forgetAfterDays)
         #   tags: [recap]  # keep 'owner' out: it wins the 「初次相遇」 promotion
         #   maxChars: 600
         #   timeoutMs: 15000
+        #   # D-a：摘要默认不进卡，卡只收 facts。容量实测：单条摘要约 236 字 ×
+        #   # recent 板块 8 位 = 1888 字，注入预算 2200 只剩 312 字，facts 无处安放。
+        #   # 摘要仍完整进 recaps.jsonl 与归档，`/recap last` 照旧可看。
+        #   writeSummaries: false
+        #   maxFacts: 5          # 一次最多收几条事实
+        #   factImportance: 60   # 模型没给重要度时的缺省值
         # temp:            # 临时记忆卡：按轮次补齐 recap 覆盖不到的近期对话
         #   enabled: true
         #   windowMinutes: 1440    # 24 小时

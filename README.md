@@ -56,22 +56,63 @@
 
 ## 记忆卡（衰减）
 
-写进卡里的是一条普通的手动记忆记录：
+> **2026-11-30 变更（D-a，DV-MEM-008）**：**摘要默认不再进卡**，卡只收 `facts`。
+>
+> 容量实测：单条摘要约 236 字，而 `recent` 板块只有 8 个位（8×236 = 1888 字），
+> 注入预算 2200 字只剩 312 字 —— 摘要与事实都进卡，事实就没有位置。
+> 卡的定义是「记得的事」，不是「工作日志」。
+>
+> 摘要仍**完整**写进 `recaps.jsonl` 与 MemPalace 归档，`/recap last` 照旧能看，不会丢。
+> 要恢复旧行为：`card.writeSummaries: true`。
+
+### 进卡的是 facts
+
+同一次调用多输出一个 `facts[]`，每条落成**独立**卡片记录：
+
+```jsonc
+{"text": "...", "next_action": "...",
+ "facts": [{"text": "朋友都叫他大湿，不要用真名称呼", "importance": 80, "source_turn": 3}]}
+```
+
+| 字段 | 值 | 为什么 |
+| --- | --- | --- |
+| `tags` | `['fact', 'recap']` | 与摘要区分，可单独检索 |
+| `title` | `记忆 · 2026-11-30 17:00 · 第 3 轮` | 带轮次，人能看出它来自哪一段 |
+| `importance` | 模型给的 1-100，缺省 60 | 高于摘要的 45：事实比进度更值得留 |
+| `provenance.externalId` | `session:<会话 id>` | 可 `ctx.sessionQuery.readSession()` 追回原话 |
+
+**防编造的主闸门**：`source_turn` 必填。模型给不出「这条来自第几轮用户原话」，
+这条 fact 直接丢弃 —— 给不出出处的，多半是推测出来的。
+
+`facts` 全程宽容：坏一条丢一条，绝不让整份简报失败。没有值得长期记住的事就输出 `[]`。
+
+### 摘要（仅在 `writeSummaries: true` 时进卡）
+
+如下表；默认关闭。
 
 | 字段 | 值 | 为什么 |
 | --- | --- | --- |
 | `source` | `manual`（由 `addManualMemory` 盖章） | 与「人手动记下」的记忆同类 |
-| `scope` | `qq`（**固定，不可配**） | 见下面那条隐私规则 |
+| `scope` | `local`（默认；也可配 `qq`） | 见下面那条隐私规则 |
 | `tags` | 只带 `recap` | 见下面「为什么**不**带 `owner`」 |
 | `importance` | 45 | < 50：超过 `forgetAfterDays`（默认 60 天）会被彻底遗忘，卡满淘汰时也排在前面 |
 | `title` | `归队简报 · 2026-11-05 03:05 · 第 10 轮` | 正文只放 summary，出处放标题 |
 | 正文 | summary + `下一步：…`，≤600 字符 | `add` 动作的 `redactForMemory` 上限就是 600 |
 
-**为什么 `scope` 只能是 `qq`**：卡的可见性规则（`card-engine.mjs` 的 `visibleFor`）里
-`scope === 'shared' | 'bili'` 的记录会进 B 站模块并被 B 站上下文渲染（上限 8 条）；
-而 `scope === 'qq' && source === 'manual'` 会被**直接从 B 站上下文排除**。
-归队简报是大湿自己对话的工作笔记，不该出现在公开回复的上下文里，
-所以插件拒绝 `shared` / `bili` 两个 scope，而不是照配执行。
+**为什么 `scope` 默认是 `local`**：卡的可见性规则（`card-engine.mjs` 的 `filterMemoryRecords`）里
+
+- `scope === 'shared' | 'bili'` 的记录会进 B 站模块并被 B 站上下文渲染（上限 8 条）→ **会泄漏到公开回复**；
+- `scope === 'local'` 不绑定任何 QQ 会话，任何本机会话都读得到，且 B 站上下文**显式排除**它。
+
+归队简报是大湿自己对话的工作笔记：它该在本机所有会话里可见，但不该出现在公开回复的上下文里。
+`local` 恰好就是这个语义，所以插件拒绝 `shared` / `bili` 两个 scope。
+
+> **2026-11-30 修正（DV-MEM-005）**：旧默认是 `qq`，而 `qq` 记录只有在拿到
+> `group:`/`private:` 会话 key 时才可见；`cardPromptConversationKey` 又只能从
+> `plugins/surfcore/state/sessions.json` 反查，于是绝大多数会话根本读不到这张卡——
+> 简报一直在写、没人读得到（`memory-card-prompt-qq.md` 长期 0 字节）。
+> 改成 `local` 后，「写进去」和「读得到」才重新是同一件事。
+> 另：`qq` 仍然可用，但那时只有带 QQ key 的会话能读回。
 
 **为什么*不*带 `owner` 标签**：`owner` 决定这条记录落进「和主人（管理员）的记忆」那一节，
 并参与「最初的日子」抽签（`refreshInitialState` 只对带 `owner` 的记录算 `isInitial`）。
@@ -233,7 +274,7 @@ recap 覆盖到第 14 轮 → 第 1–14 轮不写（已被 recap 吃下）
         deliver: store         # store = 只写 JSONL + 记忆卡；inject = 顺带注入下一步的上下文
         card:
           enabled: true        # false = 只写 JSONL，不碰记忆卡
-          scope: qq            # 固定 qq：shared/bili 会进 B 站上下文，插件会拒绝
+          scope: local         # local = 本机所有会话可见、绝不进 B 站；qq = 仅 QQ 会话可读回
           importance: 45       # <50 = 60 天后可被遗忘；50-64 = 慢淡
           tags: [recap]
           maxChars: 600        # 上限 600（记忆卡 add 动作的脱敏上限）
