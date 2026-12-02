@@ -71,6 +71,15 @@ const FUTURE_TOLERANCE_MS = 60_000
 const FROZEN_LIMIT = 500
 
 /**
+ * 账本里「已被 recap 覆盖」的条目达到多少条就顺势清理。
+ *
+ * 读侧已经不看它们了（`selectTempEntries` 按轮次跳过），但文件只追加不删，
+ * 一句「已退役」就只剩字面意思。现场实测 112 条里 70 条已覆盖——留着的唯一
+ * 后果是排查时会误判。取 32 是为了不每轮都重写整个文件（约 85 KB）。
+ */
+export const COVERED_PRUNE_MIN = 32
+
+/**
  * 归一化并校验 `temp` 配置。未知键忽略；非法值抛错让插件加载失败，
  * 与 `normalizeCardConfig` 同样的「配置错误要响」态度。
  * @param raw - cordis patch 里的 `temp` 段。
@@ -203,18 +212,25 @@ export function createTempStore(stateDir) {
     /**
      * Append one entry, compacting first when the ledger grew past its bound.
      * @param entry - `{ atMs, sessionId, turn, user, assistant, truncated }`.
-     * @param config - `{ maxEntries, windowMinutes }`.
+     * @param config - `{ maxEntries, windowMinutes, isCovered }`；`isCovered` 与读侧同一个判据。
      */
-    append(entry, { maxEntries, windowMinutes }) {
+    append(entry, { maxEntries, windowMinutes, isCovered }) {
       const existing = read()
+      const coveredBy = item => typeof isCovered === 'function'
+        && Number.isInteger(item.turn)
+        && isCovered(item.sessionId, item.turn)
       // 历史遗留的内部会话行（修好之前写进来的 Dream 指令）每写一次顺手清一次。
       // 读侧虽然已经挡住了，但它们留在盘上只会让下次排查时误以为还在生效。
       const legacy = existing.some(item => isInternalSessionId(item.sessionId))
-      if (legacy || existing.length + 1 > maxEntries) {
+      // 已被 recap 覆盖的条目同理：读侧已经不投递，留着只会让账本骗人。
+      const covered = existing.filter(coveredBy).length
+      if (legacy || existing.length + 1 > maxEntries || covered >= COVERED_PRUNE_MIN) {
         // Keep only what the window could still select; the read side filters
         // by age anyway, so this pass exists purely for disk hygiene.
         const cutoff = entry.atMs - windowMinutes * 60_000
-        const kept = existing.filter(item => item.atMs >= cutoff && !isInternalSessionId(item.sessionId))
+        const kept = existing.filter(item => item.atMs >= cutoff
+          && !isInternalSessionId(item.sessionId)
+          && !coveredBy(item))
         writeFileSync(file, kept.map(item => `${JSON.stringify(item)}\n`).join(''), 'utf8')
       } else if (endsMidLine()) {
         // A torn final line without a newline would swallow the next append,

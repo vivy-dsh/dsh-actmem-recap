@@ -37,12 +37,17 @@ const DEFAULT_DELAY_MS = 30 * 60 * 1000
 const DEFAULT_MIN_COMPLETED_TURNS = 3
 const DEFAULT_MIN_TURNS_BETWEEN_RECAPS = 2
 const DEFAULT_MAX_TOKENS = 2048
+/** 空闲扫描周期：只决定「多久检查一次表」，不改任何门槛。0 = 关闭。 */
+const DEFAULT_SWEEP_INTERVAL_MS = 60 * 1000
+const MAX_SWEEP_INTERVAL_MS = 10 * 60 * 1000
 
 /** Exported for tests so the card placement default cannot silently drift back. */
 export const DEFAULTS = Object.freeze({
   enabled: true,
   auto: true,
   delayMs: DEFAULT_DELAY_MS,
+  // 空闲扫描：只在 auto 且 > 0 时注册。它不新增门槛，只是让「时间到了」也能触发。
+  sweepIntervalMs: DEFAULT_SWEEP_INTERVAL_MS,
   minCompletedTurns: DEFAULT_MIN_COMPLETED_TURNS,
   minTurnsBetweenRecaps: DEFAULT_MIN_TURNS_BETWEEN_RECAPS,
   historyMaxTurns: 8,
@@ -113,11 +118,19 @@ export function apply(ctx, config = {}) {
   // 重启后从账本播种，否则已 recap 过的老轮次会重新开始往临时卡里写。
   const recapCoverage = new Map(store.recapCoverage())
   const tempStore = options.temp.enabled ? createTempStore(options.stateDir) : undefined
+  // 读（selectTempEntries 跳过已覆盖轮次）与写（temp 压实时删掉已覆盖条目）
+  // 共用这一处判据：两边各写一份，迟早漂成两个「已退役」的定义。
+  const coveredByRecap = (sessionId, turn) => turn <= (recapCoverage.get(sessionId) ?? -1)
 
   const sessionState = sessionId => {
     const existing = sessions.get(sessionId)
     if (existing !== undefined) return existing
-    const created = { lastRecapAt: Date.now(), lastRecapTurn: undefined, seeded: false }
+    // `session` / `lastTurnAt` / `lastAttemptAt` 只服务空闲扫描（sweepIdle）：
+    // 没有这一份会话引用，时间到了也没有对象可以归纳。
+    const created = {
+      lastRecapAt: Date.now(), lastRecapTurn: undefined, seeded: false,
+      session: undefined, lastTurnAt: undefined, lastAttemptAt: 0,
+    }
     sessions.set(sessionId, created)
     return created
   }
@@ -212,25 +225,67 @@ export function apply(ctx, config = {}) {
     if (sessionId.length === 0) return
     captureTempEntry(session, event)
     if (!options.auto) return
+    // 内部自动化会话不是主人说的话：Dream 的第一条用户消息是演化器写给执行模型的
+    // 完整指令。临时卡一直挡着它们（captureTempEntry 里有同样的守卫），但 recap 的
+    // 触发口没挡，于是 `orchestrator-*` 已经往卡里写过 6 条简报。
+    if (isSubagentSession(session) || isInternalSessionId(sessionId)) return
     const state = sessionState(sessionId)
+    const now = Date.now()
     const turn = typeof event.data?.turn === 'number' ? event.data.turn : undefined
     if (turn !== undefined) state.turn = turn
+    state.session = session
+    state.lastTurnAt = now
     if (!state.seeded) {
       // The first observed turn end defines the clock baseline, so a restart
       // does not immediately recap a long pre-existing conversation.
       state.seeded = true
-      state.lastRecapAt = Date.now()
+      state.lastRecapAt = now
       state.lastRecapTurn = turn
       return
     }
     const completed = turn ?? state.turn
     if (completed === undefined || completed < options.minCompletedTurns) return
     if (state.lastRecapTurn !== undefined && completed - state.lastRecapTurn < options.minTurnsBetweenRecaps) return
-    if (Date.now() - state.lastRecapAt < options.delayMs) return
+    if (now - state.lastRecapAt < options.delayMs) return
     if (inFlight.has(sessionId)) return
+    state.lastAttemptAt = now
     void run(session, { trigger: 'auto' }).catch(error => {
       ctx.logger?.warn?.(`[actmem-recap] automatic recap failed: ${describe(error)}`)
     })
+  }
+
+  /**
+   * 会话空闲下来之后再补一份简报。
+   *
+   * 自动调度原本只在 `turn/end` 那一刻看表：门槛要 30 分钟，而一段话常常十几分钟
+   * 就说完，之后不再有 `turn/end`，这份简报就永远不会生成。2026-12-02 实测：
+   * 20:59–21:21 的 27 轮会话、0 份简报，内容只停留在临时卡的 24 小时窗口里。
+   * 这里把「时间到了」本身也变成触发点，判据仍是原来那三条，只多一条「已经空闲」。
+   *
+   * 不新增语义：它跟下一个 `turn/end` 会做的事完全一样，只是不再要求「先说一句」。
+   */
+  const sweepIdle = () => {
+    if (!options.auto) return
+    const now = Date.now()
+    for (const [sessionId, state] of sessions) {
+      if (!state.seeded || state.session === undefined) continue
+      if (inFlight.has(sessionId)) continue
+      if (isSubagentSession(state.session) || isInternalSessionId(sessionId)) continue
+      // 优先用 `turn/end` 记下的轮次：`latestTurn()` 要遍历整段事件日志，
+      // 而扫描是每 60 秒一次的长跑，没必要每次都重扫（现场单会话上万事件）。
+      const turn = state.turn ?? latestTurn(state.session)
+      if (turn === undefined || turn < options.minCompletedTurns) continue
+      if (state.lastRecapTurn !== undefined && turn - state.lastRecapTurn < options.minTurnsBetweenRecaps) continue
+      // 空闲判据：最后一条对话必须已经停了 delayMs，否则就是聊天中途插播。
+      if (state.lastTurnAt !== undefined && now - state.lastTurnAt < options.delayMs) continue
+      if (now - state.lastRecapAt < options.delayMs) continue
+      // 失败与空简报也按 delayMs 节流：没这一行，一个一直失败的会话会每分钟打一次模型。
+      if (now - (state.lastAttemptAt ?? 0) < options.delayMs) continue
+      state.lastAttemptAt = now
+      void run(state.session, { trigger: 'auto' }).catch(error => {
+        ctx.logger?.warn?.(`[actmem-recap] idle recap failed: ${describe(error)}`)
+      })
+    }
   }
 
   /**
@@ -265,7 +320,7 @@ export function apply(ctx, config = {}) {
         user: composed.user,
         assistant: composed.assistant,
         ...composed.truncated ? { truncated: true } : {},
-      }, options.temp)
+      }, { ...options.temp, isCovered: coveredByRecap })
     } catch (error) {
       ctx.logger?.warn?.(`[actmem-recap] could not write the temporary card: ${describe(error)}`)
     }
@@ -279,6 +334,13 @@ export function apply(ctx, config = {}) {
       description: 'Summarize the current conversation as a short catch-up',
       handler,
     })
+    // 空闲扫描：让「时间到了但会话已经说完」也能产出一份简报。
+    // `unref()` 是为了不让这个定时器拖住进程退出（测试与 CLI 都受益）。
+    if (options.auto && options.sweepIntervalMs > 0) {
+      const timer = setInterval(sweepIdle, options.sweepIntervalMs)
+      timer.unref?.()
+      yield () => clearInterval(timer)
+    }
   }, 'actmem-recap lifecycle')
 
   // The temporary card reaches the model as runtime context, not as a system
@@ -292,7 +354,7 @@ export function apply(ctx, config = {}) {
           windowMinutes: options.temp.windowMinutes,
           sessionId,
           // 按轮次判：被 recap 覆盖过的轮次才跳过，之后的新轮次照常可见。
-          isCovered: (id, turn) => turn <= (recapCoverage.get(id) ?? -1),
+          isCovered: coveredByRecap,
         })
         return renderTempBlock(entries, options.temp)
       },
@@ -551,10 +613,13 @@ function normalizeConfig(config) {
   if (merged.deliver !== 'store' && merged.deliver !== 'inject') {
     throw new TypeError(`dsh-actmem-recap: deliver must be "store" or "inject", got "${String(merged.deliver)}"`)
   }
-  for (const key of ['delayMs', 'minCompletedTurns', 'minTurnsBetweenRecaps', 'historyMaxTurns', 'historyMaxBytes', 'summaryMaxChars', 'nextActionMaxChars', 'maxTokens']) {
+  for (const key of ['delayMs', 'sweepIntervalMs', 'minCompletedTurns', 'minTurnsBetweenRecaps', 'historyMaxTurns', 'historyMaxBytes', 'summaryMaxChars', 'nextActionMaxChars', 'maxTokens']) {
     if (!Number.isInteger(merged[key]) || merged[key] < 0) {
       throw new TypeError(`dsh-actmem-recap: ${key} must be a non-negative integer`)
     }
+  }
+  if (merged.sweepIntervalMs > MAX_SWEEP_INTERVAL_MS) {
+    throw new TypeError(`dsh-actmem-recap: sweepIntervalMs must be at most ${MAX_SWEEP_INTERVAL_MS}`)
   }
   if (merged.historyMaxBytes === 0 || merged.maxTokens === 0) {
     throw new TypeError('dsh-actmem-recap: historyMaxBytes and maxTokens must be positive')

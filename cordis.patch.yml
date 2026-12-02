@@ -11,6 +11,8 @@
       config:
         enabled: true
         auto: true
+        # sweepIntervalMs: 60000  # 空闲扫描：会话说完就走也能补一份（0 = 关闭）。
+        #                         # 它只决定「多久看一次表」，门槛仍是 delayMs / 轮次那三条。
         # deliver: store   # store | inject   (inject appends the recap to the next step's context)
         # card:            # decaying memory-card placement; enabled by default
         #   enabled: true
