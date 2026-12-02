@@ -20,10 +20,10 @@
         #   tags: [recap]  # keep 'owner' out: it wins the 「初次相遇」 promotion
         #   maxChars: 600
         #   timeoutMs: 15000
-        #   # D-a：摘要默认不进卡，卡只收 facts。容量实测：单条摘要约 236 字 ×
-        #   # recent 板块 8 位 = 1888 字，注入预算 2200 只剩 312 字，facts 无处安放。
-        #   # 摘要仍完整进 recaps.jsonl 与归档，`/recap last` 照旧可看。
-        #   writeSummaries: false
+        #   # 摘要默认进卡，与 facts 分区渲染：摘要 → 「最近的归队简报」（限 3 条），
+        #   # facts → 「最近记得的」（限 10 条）。实测合计约 920 字，2200 预算内。
+        #   # 摘要进长期归档只有一条路：先进卡 → 模糊/退役 → archive-outbox → MemPalace。
+        #   writeSummaries: true
         #   maxFacts: 5          # 一次最多收几条事实
         #   factImportance: 60   # 模型没给重要度时的缺省值
         # temp:            # 临时记忆卡：按轮次补齐 recap 覆盖不到的近期对话
