@@ -1,18 +1,31 @@
 {
   "name": "dsh-actmem-recap",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
-  "description": "Time- and turn-scheduled conversation recaps for DeepSeek Harness: a bounded, tool-free, user-visible catch-up summary modelled on OpenAI Codex's /recap.",
+  "description": "Per-turn memory cards for DeepSeek Harness: one model call writes a summary card into ActMem, a six-field entry into MemPalace, and the raw Q/A into a local ledger — plus the browser card that shows what each turn produced.",
   "license": "MIT",
   "main": "./src/index.mjs",
   "exports": {
     ".": "./src/index.mjs",
-    "./history": "./src/history.mjs"
+    "./history": "./src/history.mjs",
+    "./client": "./src/client.js"
   },
+  "files": [
+    "src",
+    "cordis.patch.yml",
+    "README.md"
+  ],
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-chat",
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
     }
   }
 }

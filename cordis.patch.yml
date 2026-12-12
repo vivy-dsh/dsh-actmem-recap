@@ -1,40 +1,42 @@
 # cordis.patch.yml — bundle overlay for dsh-actmem-recap.
 #
-# Registers `/recap` and, when `auto` is on, schedules a bounded catch-up recap
-# after `minCompletedTurns` turns once `delayMs` has passed since the last one.
-# Recaps are generated on an isolated, tool-free model call over user-visible
-# exchanges only, appended to $DSH_HOME/actmem-recap/recaps.jsonl, and written
-# into the decaying ActMem card in dsh-local-memory over component IPC.
+# 每轮结束时写三样东西：
+#   1. 原始问答 → $DSH_HOME/actmem-recap/raw/YYYY-MM.jsonl（全文、不调模型、最先写）
+#   2. 宫殿条目 → 记忆插件归档账本 → MemPalace（六栏全文，房间=project，类型=topic）
+#   3. 记忆卡   → ActMem（`[房间 · 时间] #编号 摘要`，窗口 5 张）
+#
+# 写之前先分诊（src/decide.mjs）：这一轮值得单独成卡（new），还是交给下一张卡综合（skip）。
+# 寒暄、被打断、没有新信息的轮次判 skip：不写卡、不写条目，原话留在 raw，由下一张卡吸收。
+# 判定失败一律回退 new；aborted / interrupted 的轮次不花模型调用，直接 skip。
+#
+# 卡与宫殿条目同一次模型调用产出；条目先落账本、卡后写，卡上的 #编号按主键取回全文。
+#
+# 浏览器半边（src/client.js）把这一轮的卡贴在聊天窗口末尾、复制/赞踩工具条的上方；
+# 数据来自 cards.jsonl 与只读接口 GET /dsh-actmem-recap/api/cards。skip 的轮次写一条墓碑，界面静默。
 - insert:
     - id: actmem-recap
       name: dsh-actmem-recap
       config:
         enabled: true
         auto: true
-        # sweepIntervalMs: 60000  # 空闲扫描：会话说完就走也能补一份（0 = 关闭）。
-        #                         # 它只决定「多久看一次表」，门槛仍是 delayMs / 轮次那三条。
-        # deliver: store   # store | inject   (inject appends the recap to the next step's context)
-        # card:            # decaying memory-card placement; enabled by default
+        # 一次只看最近 3 轮：一张卡写最后一轮，前一轮只是上下文。
+        # historyMaxTurns: 3
+        # historyMaxBytes: 16000
+        # maxTokens: 3000   # 条目 ≤4000 字 ≈ 2800 token；低于这个数会把 JSON 截断（真机实测 1200 时 17 轮丢 4 轮）
+        # decide:             # 分诊（skip/new）。不想要分诊时 enabled: false，就回到「每轮一张卡」
         #   enabled: true
-        #   scope: local   # local = visible to every local session, never to Bilibili;
-        #                  # qq = only sessions that resolve a QQ conversation key can read it back
-        #   importance: 45 # summary importance (< 50 = forgettable after forgetAfterDays)
-        #   tags: [recap]  # keep 'owner' out: it wins the 「初次相遇」 promotion
-        #   maxChars: 600
+        #   provider: ''      # 空 = 跟会话当前路由；填了就走指定模型
+        #   model: ''
+        #   maxTokens: 200
+        #   timeoutMs: 20000
+        #   contextTurns: 3
+        # card:                # ActMem 摘要卡
+        #   enabled: true
+        #   scope: local       # local = 本机所有会话可见，绝不进 B站；qq = 只对能反查出 QQ key 的会话可见
+        #   importance: 60
+        #   tags: [card]
+        #   gistMaxChars: 120
         #   timeoutMs: 15000
-        #   # 摘要默认进卡，与 facts 分区渲染：摘要 → 「最近的归队简报」（限 3 条），
-        #   # facts → 「最近记得的」（限 10 条）。实测合计约 920 字，2200 预算内。
-        #   # 摘要进长期归档只有一条路：先进卡 → 模糊/退役 → archive-outbox → MemPalace。
-        #   writeSummaries: true
-        #   maxFacts: 5          # 一次最多收几条事实
-        #   factImportance: 60   # 模型没给重要度时的缺省值
-        # temp:            # 临时记忆卡：按轮次补齐 recap 覆盖不到的近期对话
-        #   enabled: true
-        #   windowMinutes: 1440    # 24 小时
-        #   maxChars: 1500         # 注入文本上限
-        #   fullEntries: 3         # 最近几条给全文，其余给一行索引
-        #   indexChars: 42         # 索引摘要字数
-        #   userMaxChars: 300      # 单条用户消息上限
-        #   assistantHeadChars: 150
-        #   assistantTailChars: 100
-        #   maxEntries: 200        # temp.jsonl 压实阈值
+        # rooms:               # 房间表（$DSH_HOME/actmem-recap/rooms.json）
+        #   promptLimit: 40    # 提示里最多给几个房间
+        #   idleDays: 30       # 超过这么多天没活动的房间不进提示（记录保留）

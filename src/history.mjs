@@ -176,6 +176,28 @@ function joinBytes(blocks) {
  * @param budget - bytes available for labelled fields joined by blank lines.
  * @returns rendered `label: excerpt` strings.
  */
+/**
+ * 最近几条工具调用，按时间正序。
+ *
+ * 工具行是「我做了什么」的唯一字面来源：命令、路径、报错串都在参数里，摘要与宫殿正文
+ * 要引用这些原词，检索才搜得到。
+ *
+ * @param cells - 可见单元；工具行以 `kind === 'tool'` 出现。
+ * @param max - 最多几条。
+ * @returns 形如 `['- 工具 pwsh: {"command":"npm test"}']`，没有则 `[]`。
+ */
+export function recentToolLines(cells, max = 8) {
+  if (!Array.isArray(cells) || max <= 0) return []
+  const lines = []
+  for (let index = cells.length - 1; index >= 0 && lines.length < max; index -= 1) {
+    const cell = cells[index]
+    if (cell === null || typeof cell !== 'object' || cell.kind !== 'tool') continue
+    const text = typeof cell.text === 'string' ? cell.text.trim() : ''
+    if (text.length > 0) lines.push(`- ${text}`)
+  }
+  return lines.reverse()
+}
+
 /** Smallest excerpt worth rendering per field; below it the oldest field is dropped instead. */
 const MIN_FIELD_BYTES = 64
 
