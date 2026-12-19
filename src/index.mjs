@@ -755,8 +755,8 @@ export function isSubagentSession(session) {
   return Number(header.delegationDepth ?? 0) > 0
 }
 
-/** 内部自动化会话前缀：做梦 / 执行器 / 路由器。 */
-const INTERNAL_SESSION_PREFIXES = ['dream-', 'worker-', 'orchestrator-']
+/** 内部自动化会话前缀：做梦 / 执行器。路由器（orchestrator-*）是主会话，必须有卡。 */
+const INTERNAL_SESSION_PREFIXES = ['dream-', 'worker-']
 
 /** 这个会话是否是内部自动化会话。 */
 export function isInternalSessionId(sessionId) {
